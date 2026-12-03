@@ -167,6 +167,8 @@ var Sync = {
       var remote = j ? JSON.parse(b64dec(j.content)) : { trades: [], plans: [], settings: {} };
       self.sha = j ? j.sha : null;
       var loc = Store.st;
+      // поля, которые пишет только скрипт алертов: удалённое там не должно возвращаться из локальной копии
+      ["tgError", "tgChat", "lastAlertRun", "newsSent", "massSent"].forEach(function (k) { if (loc.settings && !(remote.settings && k in remote.settings)) delete loc.settings[k]; });
       var lp = loc.prefs || {}, rp = remote.prefs || {};
       var merged = { version: 2, trades: mergeArr(remote.trades, loc.trades), plans: mergeArr(remote.plans, loc.plans), settings: Object.assign({}, loc.settings || {}, remote.settings || {}),
         prefs: (rp.u || 0) > (lp.u || 0) ? rp : lp, calendar: remote.calendar || loc.calendar,
