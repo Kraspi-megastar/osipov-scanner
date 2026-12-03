@@ -434,6 +434,7 @@
           if (cfg.minRR && !(h.pl.rr >= cfg.minRR)) return;
           var ed = daysTo(t.e, cfg.today);
           if (cfg.earnExclude && isFinite(ed) && ed >= 0 && ed <= cfg.earnDays) return;
+          if (cfg.noGap && t.D && t.D.gp > 0.15) return;        // ходит гэпами: уровни пробивает открытием
           var fu = fundInfo(t, sgn);
           if (cfg.betaMin && fu && fu.betaLow) return;          // автор: где бета меньше единицы — не торгуем
           var rs = rsiTags(t, cfg.tf, sgn), pa = paTags(t, cfg.tf, sgn), cf = confluence(t, cfg.tf, sgn, h, rs, pa);

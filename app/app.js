@@ -169,8 +169,10 @@ var Sync = {
       var loc = Store.st;
       var lp = loc.prefs || {}, rp = remote.prefs || {};
       var merged = { version: 2, trades: mergeArr(remote.trades, loc.trades), plans: mergeArr(remote.plans, loc.plans), settings: Object.assign({}, loc.settings || {}, remote.settings || {}),
-        prefs: (rp.u || 0) > (lp.u || 0) ? rp : lp, calendar: remote.calendar || loc.calendar };  // календарь пишет только скрипт алертов
+        prefs: (rp.u || 0) > (lp.u || 0) ? rp : lp, calendar: remote.calendar || loc.calendar,
+        strategies: mergeArr(remote.strategies, loc.strategies) };  // календарь пишет только скрипт алертов
       var changed = JSON.stringify(merged.trades) !== JSON.stringify(remote.trades || []) || JSON.stringify(merged.plans) !== JSON.stringify(remote.plans || []) ||
+        JSON.stringify(merged.strategies) !== JSON.stringify(remote.strategies || []) ||
         stable(merged.prefs || {}) !== stable(rp);
       var newPrefs = merged.prefs === rp && rp.u && rp.u !== lp.u;
       // открытая форма: если её не трогали — подтягиваем свежую версию с другого устройства, если правят — не мешаем
@@ -206,7 +208,211 @@ var Sync = {
 };
 
 /* ======================= навигация ======================= */
-var VIEWS = ["scan", "trade", "plan", "journal", "guide", "settings"];
+var VIEWS = ["scan", "trade", "plan", "journal", "strategy", "guide", "settings"];
+/* ======================= индивидуальная торговая стратегия (урок 25) ======================= */
+// Стратегия = договор с собой из пяти частей: знание и понимание; предпосылка и подготовка;
+// ТВХ и подтверждение; риск и сопровождение; дневник. Хранится в journal.json и синхронизируется.
+var ST_TF = ["MN", "W", "D", "H4"], DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт"], stEditing = null;
+var ST_CHECKS = "Старший ТФ (MN → W → D): тренд, мы в коррекции, а не в импульсе\nЦеновой уровень точный, цена на уровне\nСкользящие 50/100/200 поддерживают, не мешают\nRSI: нет перекупленности против нас\nНет отчёта и сильных новостей\nФундамент: EPS, выручка, бета не ниже 1";
+var ST_KIND = { trend: "тренд", flat: "флет", reversal: "разворот", blank: "своя" };
+function stTemplate(kind) {
+  var b = { id: uid("s"), kind: kind, name: "Моя стратегия", created: Date.now(), dirs: ["long"], tf: ["W", "D"], setups: [], triggers: [TRIGGERS[0], TRIGGERS[6], TRIGGERS[7]],
+    sectors: [], tickers: "", ta: "trend", noGap: true, season: "", correl: "", days: [false, true, true, true, false], noFirst: true, time: "close",
+    watch: 15, checks: ST_CHECKS, friend: "", alerts: true,
+    entryRule: "Ложный пробой одной свечой: закрытие над уровнем; по тренду, от уровня до уровня", confirm: { lower: true, ma: false, rsi: false, candle: true },
+    risk: 0.5, rr: 3, safe: false, be: true, manual: false, massPct: 5, massNews: true, target: 100, review: "", signed: "" };
+  if (kind === "trend") Object.assign(b, { name: "По тренду", setups: [JSETUP.prevHigh, JSETUP.third, JSETUP.flatRetest, JSETUP.line],
+    entryRule: "Пробой с третьего раза или ретест пробитого уровня; вход по закрытию свечи над уровнем; по тренду, от уровня до уровня" });
+  if (kind === "flat") Object.assign(b, { name: "Флет", setups: [JSETUP.flatLow], ta: "acc", triggers: [TRIGGERS[0], TRIGGERS[1], TRIGGERS[2], TRIGGERS[3]],
+    entryRule: "От нижней границы флета к верхней, желательно по старшему тренду; ложный пробой границы с закрытием внутри флета" });
+  if (kind === "reversal") Object.assign(b, { name: "Разворот", setups: [JSETUP.breakK, JSETUP.breakN, JSETUP.dbl, "Голова и плечи"], triggers: [TRIGGERS[0], TRIGGERS[7], TRIGGERS[8]],
+    entryRule: "После слома структуры: ретест уровня слома, вход по закрытию свечи; подтверждение сломом на младшем ТФ" });
+  return b;
+}
+function stPairs() { return [["", "— без стратегии —"]].concat(Store.list("strategies").map(function (s) { return [s.id, s.name]; })); }
+function fillStratSelect(v) {
+  var el = $("#t_strategy"); if (!el) return;
+  var cur = v != null ? v : el.value;
+  el.innerHTML = stPairs().map(function (p) { return '<option value="' + esc(p[0]) + '"' + (p[0] === cur ? " selected" : "") + ">" + esc(p[1]) + "</option>"; }).join("");
+}
+// Разрешённые дни: объединение всех договоров; без договоров — правило автора (понедельник не торгуем)
+function dayOff(d) {
+  d = d || new Date(); var wd = d.getDay(), list = Store.list("strategies");
+  if (wd === 0 || wd === 6) return "";
+  if (!list.length) return wd === 1 ? "Понедельник" : "";
+  var allowed = list.some(function (s) { return (s.days || [])[wd - 1]; });
+  if (!allowed) return DAYS[wd - 1] === "Пн" ? "Понедельник" : DAYS[wd - 1] === "Пт" ? "Пятница" : "Сегодня (" + DAYS[wd - 1] + ")";
+  if (d.getDate() === 1 && list.every(function (s) { return s.noFirst; })) return "1-е число месяца";
+  return "";
+}
+function stViolations(s, x) {
+  var v = [], d = new Date(), wd = d.getDay();
+  if ((s.setups || []).length && s.setups.indexOf(x.setup) < 0) v.push("сетап «" + x.setup + "» не из договора");
+  if ((s.triggers || []).length && s.triggers.indexOf(x.trigger) < 0) v.push("триггер «" + x.trigger + "» не из договора");
+  if ((s.tf || []).length && s.tf.indexOf(x.tf) < 0) v.push("таймфрейм " + x.tf + " не из договора");
+  if ((s.dirs || []).length && s.dirs.indexOf(x.dir) < 0) v.push(x.dir === "short" ? "шорты договором не предусмотрены" : "покупки договором не предусмотрены");
+  if (wd >= 1 && wd <= 5 && !(s.days || [])[wd - 1]) v.push("сегодня (" + DAYS[wd - 1] + ") по договору не торгуем");
+  if (s.noFirst && d.getDate() === 1) v.push("1-е число месяца — по договору не торгуем");
+  if (isFinite(x.rr) && s.rr && x.rr < s.rr - 1e-9) v.push("R:R 1 : " + fmt(x.rr, 1) + " меньше договорного 1 : " + s.rr);
+  if (isFinite(x.risk) && s.risk && x.risk > s.risk + 1e-9) v.push("риск " + x.risk + "% больше договорного " + s.risk + "%");
+  var t = DATA.map[x.ticker];
+  if (t) {
+    if ((s.sectors || []).length && s.sectors.indexOf(t.sec) < 0) v.push("сектор " + t.sec + " не из договора");
+    if (s.noGap && t.D && t.D.gp > 0.15) v.push("бумага ходит гэпами (" + Math.round(t.D.gp * 100) + "% дней)");
+  }
+  return v;
+}
+function stStats(id, cl) {
+  var arr = cl.filter(function (t) { return t.strategy === id; }), rs = arr.map(tradeR).filter(isFinite);
+  var w = arr.filter(function (t) { return num(t.pnl) > 0; }), wr = w.map(tradeR).filter(isFinite), lr = arr.filter(function (t) { return num(t.pnl) < 0; }).map(tradeR).filter(isFinite);
+  var viol = arr.filter(function (t) { return (t.viol || []).length; }), vr = viol.map(tradeR).filter(isFinite);
+  var sum = function (a) { return a.reduce(function (x, y) { return x + y; }, 0); };
+  return { n: arr.length, win: arr.length ? w.length / arr.length : NaN, sumR: sum(rs), avgR: rs.length ? sum(rs) / rs.length : NaN,
+    rrFact: wr.length && lr.length ? (sum(wr) / wr.length) / Math.abs(sum(lr) / lr.length) : NaN, viol: viol.length, violR: sum(vr) };
+}
+function stVerdict(st, target) {
+  if (!st.n) return '<span class="tag">нет сделок</span>';
+  if (st.n < Math.min(30, target)) return '<span class="tag">набираем статистику</span>';
+  if (st.sumR < 0) return '<span class="tag down">коррекция или отказ</span>';
+  if (st.n < target) return '<span class="tag up">работает, набираем до ' + target + "</span>";
+  return '<span class="tag up">работает — можно добавлять следующую</span>';
+}
+function renderStratStats(cl) {
+  var el = $("#jStrats"); if (!el) return;
+  var list = Store.list("strategies");
+  var h = '<thead><tr><th>Стратегия</th><th class="n">Сделок</th><th class="n">Прибыльных</th><th class="n">Средний R</th><th class="n">Сумма R</th><th class="n">R:R факт</th><th class="n">С нарушением</th><th>Вывод</th></tr></thead><tbody>';
+  if (!list.length) h += '<tr><td colspan="8" class="empty">Создайте договор в разделе «Стратегия» и выбирайте его при входе — здесь появится статистика по нему.</td></tr>';
+  list.forEach(function (s) {
+    var st = stStats(s.id, cl);
+    h += "<tr><td>" + esc(s.name) + '</td><td class="n">' + st.n + " / " + (s.target || 100) + '</td><td class="n">' + (isFinite(st.win) ? fmt(st.win * 100, 0) + "%" : "—") + '</td><td class="n">' + (isFinite(st.avgR) ? fmt(st.avgR, 2) : "—") +
+      '</td><td class="n ' + (st.sumR >= 0 ? "pos" : "neg") + '">' + (st.n ? fmt(st.sumR, 2) : "—") + '</td><td class="n">' + (isFinite(st.rrFact) ? "1 : " + fmt(st.rrFact, 1) : "—") +
+      '</td><td class="n ' + (st.violR < 0 ? "neg" : "") + '">' + (st.viol ? st.viol + " (" + fmt(st.violR, 2) + " R)" : "—") + "</td><td>" + stVerdict(st, s.target || 100) + "</td></tr>";
+  });
+  var none = cl.filter(function (t) { return !t.strategy; }).length;
+  if (list.length && none) h += '<tr><td class="muted">без стратегии</td><td class="n">' + none + '</td><td colspan="6" class="muted small">Выбирайте договор в разделе «Сделка» — без него сделка вне статистики стратегий.</td></tr>';
+  el.innerHTML = h + "</tbody>";
+}
+function stApply(s) {
+  var keys = Object.keys(JSETUP).filter(function (k) { return (s.setups || []).indexOf(JSETUP[k]) >= 0; });
+  if (keys.length) { Object.keys(SCFG.setups).forEach(function (k) { SCFG.setups[k] = 0; }); keys.forEach(function (k) { SCFG.setups[k] = 1; }); }
+  var tf = s.tf || []; SCFG.tf = tf.indexOf("D") >= 0 ? "D" : tf.indexOf("W") >= 0 ? "W" : tf.indexOf("H4") >= 0 ? "H4" : SCFG.tf;
+  var d = s.dirs || []; SCFG.dir = d.length === 2 ? "both" : d[0] || SCFG.dir;
+  SCFG.sector = (s.sectors || []).length === 1 ? s.sectors[0] : "";
+  SCFG.gap = !!s.noGap;
+  if (s.rr >= 3) SCFG.rr = "3"; else if (s.rr >= 2) SCFG.rr = "2";
+  lsSet(LS_SCAN, SCFG); savePrefs(); scanInputs(); if ($("#oSector")) $("#oSector").value = SCFG.sector;
+  location.hash = "#scan"; if (DATA.uni) runScan();
+  toast("Сканер настроен по договору «" + s.name + "»" + (keys.length ? "" : " (сетапы из договора сканер не ищет — проверьте их вручную)"));
+}
+function renderStrategies(soft) {
+  var box = $("#stCards"); if (!box) return;
+  fillStratSelect();
+  var cl = Store.list("trades").filter(function (t) { return closed(t) && isFinite(num(t.pnl)); }), list = Store.list("strategies");
+  box.innerHTML = list.length ? list.map(function (s) {
+    var st = stStats(s.id, cl);
+    return '<div class="panel hit stack" style="gap:6px"><div class="row between"><b>' + esc(s.name) + '</b><span class="tag acc">' + esc(ST_KIND[s.kind] || "своя") + "</span></div>" +
+      '<div class="small">' + esc((s.setups || []).join("; ") || "сетапы не выбраны") + "</div>" +
+      '<div class="small muted">ТФ: ' + esc((s.tf || []).join(", ")) + " · риск " + s.risk + "% · R:R от 1:" + s.rr + " · дни: " + DAYS.filter(function (x, i) { return (s.days || [])[i]; }).join(", ") + "</div>" +
+      '<div class="small">Сделок: ' + st.n + " / " + (s.target || 100) + (st.n ? " · прибыльных " + fmt(st.win * 100, 0) + "% · сумма " + fmt(st.sumR, 2) + " R" : "") + " " + stVerdict(st, s.target || 100) + "</div>" +
+      '<div class="small">' + (s.signed ? '<span class="tag up">подписан ' + esc(s.signed) + "</span>" + (s.changed ? ' <span class="tag">изменён ' + esc(s.changed) + "</span>" : "") : '<span class="tag">не подписан</span>') + "</div>" +
+      '<div class="row"><button class="btn" type="button" data-st-edit="' + esc(s.id) + '">Открыть</button><button class="btn ghost" type="button" data-st-apply="' + esc(s.id) + '">Применить к сканеру</button></div></div>';
+  }).join("") : '<div class="panel empty">Договора пока нет. Начните с шаблона — «По тренду», «Флет» или «Разворот» — и подстройте под себя.</div>';
+  $$("[data-st-edit]").forEach(function (b) { b.onclick = function () { stEditing = { obj: JSON.parse(JSON.stringify(Store.get("strategies", b.dataset.stEdit))) }; renderStEdit(); }; });
+  $$("[data-st-apply]").forEach(function (b) { b.onclick = function () { stApply(Store.get("strategies", b.dataset.stApply)); }; });
+  if (!(soft && stEditing && stEditing.dirty)) renderStEdit();
+}
+function cbx(name, value, label, on, id) { return '<label class="chk"><input type="checkbox" name="' + name + '" value="' + esc(value) + '"' + (id ? ' id="' + id + '"' : "") + (on ? " checked" : "") + "><span>" + esc(label) + "</span></label>"; }
+function renderStEdit() {
+  var w = $("#stEdit"); if (!w) return;
+  if (!stEditing) { w.innerHTML = ""; return; }
+  var s = stEditing.obj, isNew = !Store.get("strategies", s.id); stEditing.dirty = false;
+  var multi = function (name, list, cur, cols) { return '<div class="chkcols"' + (cols ? ' style="columns:' + cols + '"' : "") + ">" + list.map(function (x) { return cbx(name, x, x, (cur || []).indexOf(x) >= 0); }).join("") + "</div>"; };
+  var ta = function (n, l, v, ph) { return '<label class="f"><span>' + esc(l) + '</span><textarea name="' + n + '" placeholder="' + esc(ph || "") + '">' + esc(v || "") + "</textarea></label>"; };
+  var nm = function (n, l, v, step) { return '<label class="f"><span>' + esc(l) + '</span><input type="number" step="' + (step || "any") + '" name="' + n + '" value="' + esc(v == null ? "" : v) + '"></label>'; };
+  var yn = function (n, l, v) { return cbx(n, "1", l, !!v); };
+  var secs = (DATA.sectors || []).length ? DATA.sectors : (s.sectors || []);
+  w.innerHTML = '<form class="panel stack edit-panel" id="stForm" novalidate>' +
+    '<div class="row between"><h2>' + (isNew ? "Новый договор" : "Договор «" + esc(s.name) + "»") + "</h2>" + (s.signed ? '<span class="tag up">подписан ' + esc(s.signed) + "</span>" : "") + "</div>" +
+    '<div class="fields"><label class="f"><span>Название</span><input name="name" value="' + esc(s.name) + '"></label></div>' +
+    "<h3>1. Знание и понимание</h3>" +
+    '<div class="small"><b>Я торгую</b> (самое важное — свой сетап):</div>' + multi("setups", SETUPS, s.setups, 2) +
+    '<div class="fields"><div class="f"><span>Направление</span>' + cbx("dirs", "long", "покупки", (s.dirs || []).indexOf("long") >= 0) + cbx("dirs", "short", "шорты", (s.dirs || []).indexOf("short") >= 0) + "</div>" +
+    '<div class="f"><span>Таймфреймы</span>' + ST_TF.map(function (t) { return cbx("tf", t, t, (s.tf || []).indexOf(t) >= 0); }).join("") + "</div>" +
+    '<label class="f"><span>Как ходят мои бумаги</span><select name="ta"><option value="trend"' + (s.ta === "trend" ? " selected" : "") + '>по тренду (ретесты, пробои)</option><option value="acc"' + (s.ta === "acc" ? " selected" : "") + '>импульс — накопление (флаги, вымпелы)</option><option value="both"' + (s.ta === "both" ? " selected" : "") + ">и так и так</option></select></label></div>" +
+    '<div class="small"><b>Сектора, которые я понимаю</b> (пусто — любые):</div>' + (secs.length ? multi("sectors", secs, s.sectors, 3) : '<div class="note">Список секторов появится после загрузки котировок.</div>') +
+    '<div class="fields wide">' + ta("tickers", "Мои бумаги (любимчики, которые знаю досконально)", s.tickers, "например: NBIS, NVDA, JPM") + "</div>" +
+    yn("noGap", "Не торгую бумаги, которые ходят гэпами (пробивают уровни открытием)", s.noGap) +
+    '<div class="fields wide">' + ta("season", "Сезонность", s.season, "например: IV квартал — потребительский и финансовый сектора") + ta("correl", "Корреляции", s.correl, "например: золото против индекса доллара; сектор A против сектора B") + "</div>" +
+    '<div class="fields"><div class="f"><span>Дни торговли</span>' + DAYS.map(function (d, i) { return cbx("days", String(i), d, (s.days || [])[i], "st_d" + i); }).join("") + "</div>" +
+    '<div class="f"><span>&nbsp;</span>' + yn("noFirst", "1-го числа не торгую", s.noFirst) + "</div>" +
+    '<label class="f"><span>Время входа</span><select name="time"><option value="close"' + (s.time === "close" ? " selected" : "") + '>последние 5–10 минут перед закрытием</option><option value="open"' + (s.time === "open" ? " selected" : "") + '>на открытии рынка (17:30 МСК)</option><option value="both"' + (s.time === "both" ? " selected" : "") + '>открытие или закрытие</option><option value="any"' + (s.time === "any" ? " selected" : "") + ">любое</option></select></label></div>" +
+    "<h3>2. Предпосылка и подготовка</h3>" +
+    '<div class="fields">' + nm("watch", "Бумаг в watchlist на неделю", s.watch, "1") + "</div>" +
+    '<div class="fields wide">' + ta("checks", "Проверить всё (по каждой бумаге)", s.checks) + ta("friend", "«Звонок другу»: у кого уточняю фундамент, опционы, сектор", s.friend, "имя — тема; или запрос к ИИ из панели бумаги") + "</div>" +
+    yn("alerts", "На каждую отобранную бумагу ставлю алерт — когда сработает, решение уже готово", s.alerts) +
+    "<h3>3. ТВХ и подтверждение</h3>" +
+    '<div class="small"><b>Мои точки входа:</b></div>' + multi("triggers", TRIGGERS, s.triggers, 2) +
+    '<div class="fields wide">' + ta("entryRule", "Конкретные условия входа", s.entryRule) + "</div>" +
+    '<div class="f"><span>Подтверждение</span>' + cbx("confirm", "lower", "младший ТФ (слом структуры в нашу сторону)", s.confirm && s.confirm.lower) + cbx("confirm", "ma", "скользящие (отскок от 200-й и т. п.)", s.confirm && s.confirm.ma) +
+    cbx("confirm", "rsi", "RSI: выход из перепроданности на H4", s.confirm && s.confirm.rsi) + cbx("confirm", "candle", "свечная модель на уровне", s.confirm && s.confirm.candle) + "</div>" +
+    "<h3>4. Риск и сопровождение</h3>" +
+    '<div class="fields">' + nm("risk", "Риск на сделку, %", s.risk) + nm("rr", "R:R не меньше 1 :", s.rr) + nm("massPct", "Массовое закрытие: открытые позиции, % к депозиту", s.massPct) + "</div>" +
+    yn("safe", "Правило сейфа (треть пути — 50% и стоп в безубыток)", s.safe) + yn("be", "Стоп в безубыток при новой ТВХ / докупке", s.be) +
+    yn("manual", "Закрываю вручную (если каждый день в рынке; если нет — только стоп и тейк)", s.manual) +
+    yn("massNews", "Перед «казиношной» новостью при достижении порога фиксирую весь прибыльный портфель", s.massNews) +
+    "<h3>5. Дневник</h3>" +
+    '<div class="fields">' + nm("target", "Сделок для вывода по статистике", s.target, "1") + "</div>" +
+    '<div class="fields wide">' + ta("review", "Разбор: что скорректировать или от чего избавиться", s.review) + "</div>" +
+    '<div class="row"><button class="btn pri" type="submit">Сохранить</button><button class="btn" type="button" id="stSign">' + (s.signed ? "Переподписать" : "Подписать договор") + '</button>' +
+    (isNew ? "" : '<button class="btn" type="button" id="stApplyBtn">Применить к сканеру</button><button class="btn ghost" type="button" id="stDel">Удалить</button>') +
+    '<button class="btn ghost" type="button" id="stClose">Закрыть</button></div></form>';
+  var f = $("#stForm");
+  f.addEventListener("input", function () { stEditing.dirty = true; });
+  var save = function (sign) {
+    var o = stRead(f, stEditing.obj), was = Store.get("strategies", o.id);
+    if (sign) { o.signed = today(); delete o.changed; }
+    else if (was && was.signed && stable(Object.assign({}, was, { u: 0, changed: 0 })) !== stable(Object.assign({}, o, { u: 0, changed: 0 }))) o.changed = today();
+    Store.put("strategies", o); stEditing = { obj: JSON.parse(JSON.stringify(o)) }; renderStrategies(); fillStratSelect();
+    toast(sign ? "Договор подписан. Нарушать его нельзя — приложение будет напоминать" : "Договор сохранён");
+  };
+  f.addEventListener("submit", function (e) { e.preventDefault(); save(false); });
+  $("#stSign").onclick = function () { save(true); };
+  $("#stClose").onclick = function () { stEditing = null; renderStEdit(); };
+  if ($("#stApplyBtn")) $("#stApplyBtn").onclick = function () { stApply(stRead(f, stEditing.obj)); };
+  if ($("#stDel")) $("#stDel").onclick = function () { Store.del("strategies", s.id); stEditing = null; renderStrategies(); toast("Договор удалён"); };
+}
+function stRead(f, base) {
+  var o = JSON.parse(JSON.stringify(base));
+  var val = function (n) { var el = f.querySelector('[name="' + n + '"]'); return el ? el.value : ""; };
+  var many = function (n) { return [].slice.call(f.querySelectorAll('[name="' + n + '"]:checked')).map(function (i) { return i.value; }); };
+  var on = function (n) { var el = f.querySelector('[name="' + n + '"]'); return !!(el && el.checked); };
+  ["name", "tickers", "season", "correl", "checks", "friend", "entryRule", "review", "ta", "time"].forEach(function (k) { o[k] = val(k); });
+  o.name = o.name.trim() || "Моя стратегия";
+  o.setups = many("setups"); o.dirs = many("dirs"); o.tf = many("tf"); o.triggers = many("triggers"); o.sectors = many("sectors");
+  if (!f.querySelector('[name="sectors"]')) o.sectors = base.sectors || [];
+  var dd = many("days"); o.days = [0, 1, 2, 3, 4].map(function (i) { return dd.indexOf(String(i)) >= 0; });
+  ["noGap", "noFirst", "alerts", "safe", "be", "manual", "massNews"].forEach(function (k) { o[k] = on(k); });
+  var cf = many("confirm"); o.confirm = { lower: cf.indexOf("lower") >= 0, ma: cf.indexOf("ma") >= 0, rsi: cf.indexOf("rsi") >= 0, candle: cf.indexOf("candle") >= 0 };
+  ["watch", "risk", "rr", "massPct", "target"].forEach(function (k) { var x = num(val(k)); o[k] = isFinite(x) ? x : base[k]; });
+  return o;
+}
+// Открытый портфель: результат открытых позиций (по последнему закрытию дня) к депозиту
+function portfolioOpen() {
+  var dep = num((Store.st.prefs && Store.st.prefs.calc && Store.st.prefs.calc.dep)) || num(readCalc().dep), pnl = 0, n = 0, prof = [];
+  Store.list("trades").forEach(function (t) {
+    if ((t.status || "open") !== "open") return;
+    var q = DATA.map[t.ticker], e = num(t.entry), sh = num(t.shares); if (!q || !isFinite(e) || !(sh > 0)) return;
+    var p = sgn(t) * (q.px - e) * sh + partialSum(t); pnl += p; n++; if (p > 0) prof.push(t.ticker);
+  });
+  return { pnl: pnl, pct: dep > 0 ? pnl / dep * 100 : NaN, n: n, prof: prof.join(", ") };
+}
+function massThreshold() {
+  var list = Store.list("strategies");
+  if (!list.length) return 5; // по опыту автора: +5% и больше к депозиту
+  var th = list.filter(function (s) { return s.massNews; }).map(function (s) { return num(s.massPct); }).filter(isFinite);
+  return th.length ? Math.min.apply(null, th) : 0;
+}
+
 /* ======================= общие настройки (синхронизируются) ======================= */
 // Депозит, риск, комиссии и настройки сканера — общие для всех устройств.
 var prefsTimer = null;
@@ -285,7 +491,7 @@ function loadData() {
     var sel = $("#oSector"), cur = SCFG.sector;
     sel.innerHTML = '<option value="">все</option>' + DATA.sectors.map(function (s) { return "<option" + (s === cur ? " selected" : "") + ">" + esc(s) + "</option>"; }).join("");
     $("#runScan").disabled = false;
-    renderSectors();
+    renderSectors(); renderNews(); renderJournal(true);   // цены появились: портфель и массовое закрытие
     if (SCFG.auto !== false) runScan();
   }).catch(function () {
     $("#dataInfo").textContent = "данные недоступны";
@@ -295,7 +501,7 @@ function loadData() {
 
 /* ======================= сканер ======================= */
 var SCFG = Object.assign({ tf: "D", dir: "long", setups: { breakK: 1, breakN: 1, prevHigh: 1, line: 1, flatLow: 1, flatRetest: 1, third: 1, dbl: 1 },
-  zIn: true, zNear: true, mn: true, w: true, earn: true, trg: false, rsi: false, cf: "0", beta: true, rr: "2", cap: 10, sector: "" }, lsGet(LS_SCAN, {}));
+  zIn: true, zNear: true, mn: true, w: true, earn: true, trg: false, rsi: false, cf: "0", beta: true, gap: false, rr: "2", cap: 10, sector: "" }, lsGet(LS_SCAN, {}));
 var LAST = [];
 function initScan() {
   var box = $("#oSetups"), html = "";
@@ -316,7 +522,7 @@ function initScan() {
 function scanInputs() {
   $$("[data-setup]").forEach(function (i) { i.checked = !!SCFG.setups[i.dataset.setup]; });
   $("#oZoneIn").checked = SCFG.zIn; $("#oZoneNear").checked = SCFG.zNear; $("#oMn").checked = SCFG.mn; $("#oW").checked = SCFG.w;
-  $("#oEarn").checked = SCFG.earn; $("#oTrg").checked = SCFG.trg; $("#oRsi").checked = !!SCFG.rsi; $("#oRR").value = SCFG.rr; $("#oCf").value = SCFG.cf || "0"; $("#oBeta").checked = SCFG.beta !== false; $("#oCap").value = SCFG.cap;
+  $("#oEarn").checked = SCFG.earn; $("#oTrg").checked = SCFG.trg; $("#oRsi").checked = !!SCFG.rsi; $("#oRR").value = SCFG.rr; $("#oCf").value = SCFG.cf || "0"; $("#oBeta").checked = SCFG.beta !== false; $("#oGap").checked = !!SCFG.gap; $("#oCap").value = SCFG.cap;
   if (SCFG.sector != null && $("#oSector").querySelector('option[value="' + SCFG.sector.replace(/"/g, "") + '"]')) $("#oSector").value = SCFG.sector;
   segSync();
 }
@@ -327,7 +533,7 @@ function segSync() {
 function readScanCfg() {
   $$("[data-setup]").forEach(function (i) { SCFG.setups[i.dataset.setup] = i.checked ? 1 : 0; });
   SCFG.zIn = $("#oZoneIn").checked; SCFG.zNear = $("#oZoneNear").checked; SCFG.mn = $("#oMn").checked; SCFG.w = $("#oW").checked;
-  SCFG.earn = $("#oEarn").checked; SCFG.trg = $("#oTrg").checked; SCFG.rsi = $("#oRsi").checked; SCFG.rr = $("#oRR").value; SCFG.cf = $("#oCf").value; SCFG.beta = $("#oBeta").checked; SCFG.cap = num($("#oCap").value) || 0; SCFG.sector = $("#oSector").value;
+  SCFG.earn = $("#oEarn").checked; SCFG.trg = $("#oTrg").checked; SCFG.rsi = $("#oRsi").checked; SCFG.rr = $("#oRR").value; SCFG.cf = $("#oCf").value; SCFG.beta = $("#oBeta").checked; SCFG.gap = $("#oGap").checked; SCFG.cap = num($("#oCap").value) || 0; SCFG.sector = $("#oSector").value;
 }
 function saveScanCfg() { lsSet(LS_SCAN, SCFG); savePrefs(); }
 function engineCfg(all) {
@@ -335,7 +541,7 @@ function engineCfg(all) {
   var zones = all ? ["in", "near"] : [].concat(SCFG.zIn ? ["in"] : [], SCFG.zNear ? ["near"] : []);
   return { tf: SCFG.tf, dirs: SCFG.dir === "both" ? ["long", "short"] : [SCFG.dir], setups: setups, tol: 0.75, stopAtr: 0.5,
     mnFilter: all ? false : SCFG.mn, wFilter: all ? false : SCFG.w, earnDays: 14, earnExclude: all ? false : SCFG.earn,
-    minRR: all ? 0 : num(SCFG.rr) || 0, zones: zones, minCap: all ? 0 : SCFG.cap, sector: all ? "" : SCFG.sector, today: today(), minCf: all ? 0 : num(SCFG.cf) || 0, betaMin: all ? false : SCFG.beta !== false };
+    minRR: all ? 0 : num(SCFG.rr) || 0, zones: zones, minCap: all ? 0 : SCFG.cap, sector: all ? "" : SCFG.sector, today: today(), minCf: all ? 0 : num(SCFG.cf) || 0, betaMin: all ? false : SCFG.beta !== false, noGap: all ? false : !!SCFG.gap };
 }
 function runScan() {
   if (!DATA.uni) return;
@@ -456,6 +662,7 @@ function renderSide() {
   var ed = daysTo(t.e);
   var html = '<div class="row">' + trendTag(mT, "MN") + trendTag(wT, "W") + trendTag(dT, "D") + "</div>";
   html += '<div class="small">RSI(14): ' + ["M", "W", "D", "H4"].filter(function (k) { return t[k]; }).map(function (k) { var x = rsiVal(t, k); return (k === "M" ? "MN" : k) + " <b class=\"mono\">" + (isFinite(x) ? fmt(x, 0) : "—") + "</b>" + rsiZone(x); }).join(" · ") + "</div>";
+  if (t.D && t.D.gp != null) html += '<div class="small">Гэпы (больше 0,5 ATR): <b>' + Math.round(t.D.gp * 100) + "% дней</b>" + (t.D.gp > 0.15 ? ' <span class="tag">ходит гэпами — уровни пробивает открытием</span>' : "") + "</div>";
   html += '<div class="small">Цена: <b class="mono">' + px(t.px) + "</b>" + (t.e ? ' · отчёт: <b>' + esc(t.e) + "</b>" + (isFinite(ed) && ed >= 0 && ed <= 14 ? ' <span class="tag down">через ' + ed + " дн.</span>" : "") : "") + "</div>";
   if (found.length) {
     var f = found[0];
@@ -510,11 +717,12 @@ function renderSide() {
 
 /* ======================= сделка: чек-лист + калькулятор ======================= */
 var UI = lsGet(LS_UI, {});
-var dir = UI.dir || "long", checks = UI.checks || {}, lastCalc = null, addTo = null;
+var dir = UI.dir || "long", checks = UI.checks || {}, lastCalc = null, addTo = null, lastViol = [];
 function initTrade() {
   $("#t_setup").innerHTML = opts(SETUPS, UI.setup || SETUPS[0]);
   $("#t_trigger").innerHTML = opts(TRIGGERS, UI.trigger || TRIGGERS[0]);
   $("#t_ticker").value = UI.ticker || ""; $("#t_tf").value = UI.tf || "D";
+  fillStratSelect(UI.strategy || "");
   var html = "";
   CHECKS.forEach(function (g) {
     html += '<div class="chk-group"><h3>' + esc(g.g) + "</h3>";
@@ -537,7 +745,9 @@ function setCalc(C) { $("#c_dep").value = C.dep; $("#c_risk").value = C.risk; $(
 function prefillTrade(s, h) {
   $("#t_ticker").value = s;
   if (h) {
-    $("#t_setup").value = JSETUP[h.k] || SETUPS[0]; $("#t_tf").value = h.tf === "W" || h.tf === "H4" ? h.tf : "D";
+    $("#t_setup").value = JSETUP[h.k] || SETUPS[0];
+    var stm = Store.list("strategies").find(function (x) { return (x.setups || []).indexOf(JSETUP[h.k]) >= 0 && ((x.tf || []).indexOf(h.tf) >= 0 || !(x.tf || []).length); });
+    if (stm) $("#t_strategy").value = stm.id; $("#t_tf").value = h.tf === "W" || h.tf === "H4" ? h.tf : "D";
     var c = readCalc(); c.entry = +(+h.entry).toFixed(4); c.stop = +(+h.stop).toFixed(4); c.take = +(+h.takeLevel).toFixed(4); c.tp = "0.8";
     setCalc(c); setDir(h.dir, true);
     $("#calcNote").textContent = "Цифры из сканера: вход у уровня, стоп за уровнем на 0,5 ATR, тейк — следующий уровень. Поправьте по факту на графике.";
@@ -597,9 +807,18 @@ function verdict() {
   else if (needLower) { cls = "wait"; html = "<b>Ждать подтверждения на младшем ТФ</b><div class='small'>Отскок пинбаром или двумя свечами — только после слома структуры на младшем таймфрейме.</div>"; }
   else if (r.rr < 3) { cls = "wait"; html = "<b>Можно, но R:R 1 : " + fmt(r.rr, 1) + " ниже 1:3</b><div class='small'>Для сетапа, который у вас в журнале стабильно в плюсе.</div>"; }
   else { cls = "ok"; html = "<b>Сделка по правилам: R:R 1 : " + fmt(r.rr, 1) + "</b><div class='small'>Вход по закрытию свечи, стоп не двигаем.</div>"; }
+  // урок «Индивидуальная стратегия»: сделка должна соответствовать договору
+  var stg = Store.get("strategies", $("#t_strategy").value);
+  lastViol = [];
+  if (stg && !stg.del) {
+    lastViol = stViolations(stg, { setup: $("#t_setup").value, trigger: $("#t_trigger").value, tf: $("#t_tf").value, dir: dir, rr: r && r.ok ? r.rr : NaN,
+      risk: readCalc().risk, ticker: ($("#t_ticker").value || "").toUpperCase() });
+    if (lastViol.length) { cls = "no"; html = "<b>Нарушение договора «" + esc(stg.name) + "» — не входить</b><ul class='small'>" + lastViol.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + "</ul>" + html; }
+    else html += "<div class='small'>Сделка соответствует договору «" + esc(stg.name) + "»." + (stg.time === "open" ? " Вход — на открытии рынка." : stg.time === "close" ? " Вход — в последние минуты перед закрытием." : "") + "</div>";
+  }
   // урок «Фундамент»: новости, понедельник, диверсификация
   var extra = [], nr = newsRisk(), tk = ($("#t_ticker").value || "").toUpperCase(), sl = sectorLoad(tk);
-  if (nr.monday) extra.push("<b>Понедельник:</b> по методике новые сделки не открываем — отбираем бумаги, входы во вторник–среду.");
+  if (nr.monday) extra.push("<b>" + esc(nr.offText) + ":</b> по договору новые сделки не открываем — отбираем бумаги и ставим алерты.");
   if (nr.today.length) extra.push("<b>Сегодня сильная новость:</b> " + esc(nr.today.map(newsLine).join("; ")) + ". Новость — казино: перед ней в сделку не входим.");
   else if (nr.tomorrow.length) extra.push("Завтра сильная новость: " + esc(nr.tomorrow.map(newsLine).join("; ")) + ".");
   if (sl >= 2) extra.push("В секторе " + esc((DATA.map[tk] || {}).sec || "") + " уже открыто сделок: " + sl + ". Диверсифицируйте — не все яйца в одну корзину.");
@@ -622,7 +841,8 @@ function newsEvents() {
 function dayKey(d) { return d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate(); }
 function newsRisk() {
   var t0 = new Date(), t1 = new Date(Date.now() + 864e5), ev = newsEvents();
-  return { today: ev.filter(function (e) { return dayKey(e.d) === dayKey(t0); }), tomorrow: ev.filter(function (e) { return dayKey(e.d) === dayKey(t1); }), monday: t0.getDay() === 1, all: ev };
+  var off = dayOff(t0);
+  return { today: ev.filter(function (e) { return dayKey(e.d) === dayKey(t0); }), tomorrow: ev.filter(function (e) { return dayKey(e.d) === dayKey(t1); }), monday: !!off, offText: off, all: ev };
 }
 function newsLine(e) {
   return e.d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) + " — " + e.n + (e.f ? " (прогноз " + e.f + (e.p ? ", было " + e.p : "") + ")" : "");
@@ -630,7 +850,9 @@ function newsLine(e) {
 function renderNews() {
   var bar = $("#newsBar"); if (!bar) return;
   var nr = newsRisk(), parts = [], hidden = lsGet("osipov.newsHide", "") === dayKey(new Date());
-  if (nr.monday) parts.push("<b>Понедельник:</b> по методике не торгуем — отбираем бумаги и ставим алерты.");
+  if (nr.monday) parts.push("<b>" + esc(nr.offText) + ":</b> по договору не торгуем — отбираем бумаги и ставим алерты.");
+  var pf = portfolioOpen(), thr = massThreshold();
+  if (thr && pf.n && pf.pct >= thr && (nr.today.length || nr.tomorrow.length)) parts.push("<b>Массовое закрытие портфеля:</b> открытые позиции дают " + (pf.pct >= 0 ? "+" : "") + fmt(pf.pct, 1) + "% к депозиту, а " + (nr.today.length ? "сегодня" : "завтра") + " «казиношная» новость. По опыту автора — зафиксировать все прибыльные позиции (" + pf.prof + "), около нуля можно оставить.");
   if (nr.today.length) parts.push("<b>Сегодня:</b> " + esc(nr.today.map(newsLine).join("; ")) + ". Перед сильной новостью в новые сделки не входим, прибыльные позиции частично фиксируем.");
   if (nr.tomorrow.length) parts.push("<b>Завтра:</b> " + esc(nr.tomorrow.map(newsLine).join("; ")) + ".");
   if (!parts.length && nr.all.length) { var e = nr.all[0]; parts.push("Ближайшая важная новость США: <b>" + esc(e.d.toLocaleDateString("ru-RU", { weekday: "short", day: "numeric", month: "short" }) + ", " + newsLine(e)) + "</b>."); }
@@ -656,7 +878,8 @@ function renderSectors() {
   Store.list("trades").forEach(function (x) { var sec = (DATA.map[x.ticker] || {}).sec; if ((x.status || "open") === "open" && S[sec]) S[sec].open++; });
   var rows = Object.keys(S).map(function (k) { return [k, S[k]]; }).sort(function (a, b) { return b[1].w / b[1].n - a[1].w / a[1].n; });
   var pc = function (a, n) { return n ? Math.round(a / n * 100) : 0; };
-  box.innerHTML = '<p class="note">Сектор часто идёт целиком: если почти весь сектор смотрит вверх, ищите в нём лучшую бумагу — самый сильный фундамент и лучшую точку входа. Но не складывайте все сделки в один сектор. Нажмите на сектор — сканер покажет только его.</p>' +
+  var mo = new Date().getMonth(), season = mo >= 9 ? '<p class="note"><b>Сезонность (IV квартал):</b> по опыту автора перед Новым годом часто растут потребительский и финансовый сектора — проверьте их в первую очередь.</p>' : "";
+  box.innerHTML = season + '<p class="note">Сектор часто идёт целиком: если почти весь сектор смотрит вверх, ищите в нём лучшую бумагу — самый сильный фундамент и лучшую точку входа. Но не складывайте все сделки в один сектор. Нажмите на сектор — сканер покажет только его.</p>' +
     '<table class="sectab"><tr><th>Сектор</th><th class="n">Бумаг</th><th class="n">MN вверх</th><th class="n">W вверх</th><th class="n">W вниз</th><th class="n">Находок</th><th class="n">Открыто</th></tr>' +
     rows.map(function (r) { var x = r[1], wu = pc(x.w, x.n);
       return '<tr data-sec="' + esc(r[0]) + '"><td>' + esc(r[0]) + (SCFG.sector === r[0] ? ' <span class="tag acc">фильтр</span>' : "") + '</td><td class="n">' + x.n + '</td><td class="n">' + pc(x.m, x.n) + '%</td><td class="n ' + (wu >= 60 ? "pos" : wu <= 30 ? "neg" : "") + '">' + wu + '%</td><td class="n">' + pc(x.wd, x.n) + '%</td><td class="n">' + (x.hits || "") + '</td><td class="n">' + (x.open || "") + "</td></tr>"; }).join("") + "</table>" +
@@ -670,7 +893,7 @@ function onTradeChange(e) {
   calc();
   clearTimeout(saveUiTimer);
   savePrefs();
-  saveUiTimer = setTimeout(function () { UI = { dir: dir, checks: checks, setup: $("#t_setup").value, trigger: $("#t_trigger").value, ticker: $("#t_ticker").value, tf: $("#t_tf").value, calc: readCalc() }; lsSet(LS_UI, UI); }, 400);
+  saveUiTimer = setTimeout(function () { UI = { dir: dir, checks: checks, strategy: $("#t_strategy").value, setup: $("#t_setup").value, trigger: $("#t_trigger").value, ticker: $("#t_ticker").value, tf: $("#t_tf").value, calc: readCalc() }; lsSet(LS_UI, UI); }, 400);
 }
 function reasonText() {
   var done = []; CHECKS.forEach(function (g) { g.items.forEach(function (it) { if (checks[it.id]) done.push(it.t); }); });
@@ -684,6 +907,7 @@ function tradeToJournal() {
   var par = addTo && Store.get("trades", addTo);
   if (par && par.ticker === editing.obj.ticker && (par.dir || "long") === dir) editing.obj.parent = par.id;
   addTo = null;
+  if ($("#t_strategy").value) { editing.obj.strategy = $("#t_strategy").value; if (lastViol.length) editing.obj.viol = lastViol.slice(); }
   location.hash = "#journal"; renderJournal();
   setTimeout(function () { var el = $("#editWrap"); if (el) el.scrollIntoView({ block: "start" }); }, 50);
 }
@@ -715,7 +939,10 @@ function renderJournal(soft) {
   h += kv("Средний R", isFinite(avgR) ? '<span class="' + (avgR >= 0 ? "pos" : "neg") + '">' + fmt(avgR, 2) + "</span>" : "—");
   h += kv("Профит-фактор", gl > 0 ? fmt(gp / gl, 2) : (gp > 0 ? "∞" : "—"));
   h += kv("Заполнено ЧБД", cl.length ? fmt(chbd, 0) + " из " + fmt(cl.length, 0) : "—");
+  var pf = showEx ? null : portfolioOpen();
+  if (pf && pf.n) h += kv("Открытые позиции", '<span class="' + (pf.pct >= 0 ? "pos" : "neg") + '">' + (pf.pct >= 0 ? "+" : "") + fmt(pf.pct, 1) + "%</span> к депозиту" + (massThreshold() && pf.pct >= massThreshold() ? ' <span class="tag warn">порог массового закрытия</span>' : ""));
   $("#jStats").innerHTML = h;
+  renderStratStats(cl);
   var th = '<thead><tr><th>Дата</th><th>Тикер</th><th>ТФ</th><th>Сторона</th><th>Сетап</th><th>Статус</th><th class="n">Риск $</th><th class="n">Итог $</th><th class="n">R</th><th></th></tr></thead>';
   var tb = rows.map(function (t) {
     var R = tradeR(t), p = num(t.pnl), st = t.status || "open", stc = st === "take" ? "up" : st === "stop" ? "down" : st === "open" ? "acc" : "";
@@ -734,6 +961,7 @@ function renderJournal(soft) {
   $("#jSetups").innerHTML = sh + "</tbody>";
   if (!(soft && editing && editing.dirty)) renderEdit();
 }
+function selKV(n, l, pairs, v) { return '<label class="f"><span>' + esc(l) + '</span><select name="' + n + '" id="f_' + n + '">' + pairs.map(function (p) { return '<option value="' + esc(p[0]) + '"' + (p[0] === v ? " selected" : "") + ">" + esc(p[1]) + "</option>"; }).join("") + "</select></label>"; }
 function fld(n, l, type, v) { return '<label class="f"><span>' + esc(l) + '</span><input name="' + n + '" id="f_' + n + '" type="' + type + '"' + (type === "number" ? ' step="any"' : "") + ' value="' + esc(v == null ? "" : v) + '"></label>'; }
 function sel(n, l, list, v) { return '<label class="f"><span>' + esc(l) + '</span><select name="' + n + '" id="f_' + n + '">' + opts(list, v) + "</select></label>"; }
 function area(n, l, v) { return '<label class="f"><span>' + esc(l) + '</span><textarea name="' + n + '" id="f_' + n + '">' + esc(v || "") + "</textarea></label>"; }
@@ -751,7 +979,8 @@ function renderEdit() {
     '<h3>Вход</h3><div class="fields">' + fld("date", "Дата", "date", t.date) + fld("ticker", "Тикер", "text", t.ticker) + sel("tf", "ТФ", ["D", "W", "MN", "H4"], t.tf) +
     '<label class="f"><span>Сторона</span><select name="dir" id="f_dir"><option value="long"' + (t.dir !== "short" ? " selected" : "") + '>Покупка</option><option value="short"' + (t.dir === "short" ? " selected" : "") + ">Шорт</option></select></label>" +
     fld("deposit", "Депозит, $", "number", t.deposit) + fld("riskPct", "Риск, %", "number", t.riskPct) + fld("entry", "Вход", "number", t.entry) + fld("stop", "Стоп", "number", t.stop) + fld("take", "Тейк", "number", t.take) + fld("shares", "Акций", "number", t.shares) + fld("riskUsd", "Риск, $", "number", t.riskUsd) +
-    '</div><div class="fields wide">' + sel("setup", "Сетап", SETUPS, t.setup) + sel("trigger", "Триггер", TRIGGERS, t.trigger) + "</div>" +
+    '</div><div class="fields wide">' + sel("setup", "Сетап", SETUPS, t.setup) + sel("trigger", "Триггер", TRIGGERS, t.trigger) + selKV("strategy", "Стратегия", stPairs(), t.strategy || "") + "</div>" +
+    ((t.viol || []).length ? '<div class="note neg">При входе нарушено правило договора: ' + esc(t.viol.join("; ")) + "</div>" : "") +
     '<div class="fields wide">' + area("reason", "Почему вхожу (MN → W → D, триггер)", t.reason) + area("before", "Состояние до работы", t.before) + "</div>" +
     (editing.isNew && t.parent ? moveStopsBox(t) : "") +
     (!editing.isNew && (t.status || "open") === "open" ? '<div id="mgmt" class="stack"></div>' : mgmtLog(t)) +
@@ -992,6 +1221,7 @@ function initGuide() {
   html += sec("RSI (индекс относительной силы)", "<ul><li><b>RSI(14), уровни 30 и 70.</b> Выше 70 — перекупленность, ниже 30 — перепроданность, середина — «зона неинтересно»: сигналов там нет.</li><li><b>Только по тренду.</b> Выход из перепроданности (пересечение 30 снизу вверх) — дополнительное подтверждение запланированной ТВХ: ретест, ложный пробой, нижняя граница флета. В шорт — выход из перекупленности через 70. Против тренда сигнал обманный.</li><li><b>Конвергенция</b> у зоны входа: цена обновила минимум, а RSI — нет (продавцы кончаются). Сильный повод искать покупку.</li><li><b>Дивергенция</b> на максимумах: цена обновила максимум, RSI — нет (покупатель кончился). Фиксируем вручную.</li><li>Перекупленность на <b>D</b> — идут активные покупки. На <b>W и MN</b> — пора думать о фиксации. Все ТФ в перекупленности — продолжение 50/50, лучше фиксировать.</li><li>На акциях D, W, MN редко заходят в зоны — входы по RSI ищите на <b>H4</b> (и H1). Уход H1/H4 в перекупленность по тренду — пошли большие деньги: можно войти раньше закрытия дневной свечи (ближе к концу сессии), стоп короче, без риска гэпа.</li><li>Скользящие (MA) запаздывают: если техника уже дала ложный пробой, а 50 и 200 вот-вот пересекутся — входим по технике, не ждём пересечения.</li><li>RSI, свечи, скользящие — только помощники. Основа — теханализ и фундамент.</li></ul>");
   html += sec("Прайс экшен", "<ul><li><b>Кто контролирует рынок</b> — быки или медведи — видно по свечам и волнам, без индикаторов. Основа: уровни + свечи.</li><li><b>Тренд затухает</b>, если: импульсы короче; импульсы положе; коррекции круче; свечи импульсов мельче; свечи коррекций крупнее. Сканер пишет «покупатели слабеют» или «продавцы выдыхаются».</li><li><b>Контекст и место важнее самой свечи.</b> Пинбар на важном уровне значит много, в середине графика — ничего. Заучивать паттерны не нужно — нужно понимать, что свеча говорит о настроении.</li><li><b>Тело и тени:</b> большое тело без теней — сила; маленькое тело и большие тени — нерешительность; маленькое тело без теней — нет интереса; большое тело с длинными тенями — волатильность. Длинные тени у уровня — отторжение уровня.</li><li><b>Одиночные:</b> марибозу — продолжение; волчок и доджи — неопределённость (доджи сам по себе не сигнал); пинбар — отскок от уровня.</li><li><b>Комбинации:</b> поглощение — сильный разворот, на откатах в тренде годится для добора; утренняя / вечерняя звезда (третья свеча подтверждает, гэп усиливает); молот после падения и повешенный после роста — одна форма, разный смысл (молот надёжнее с бычьей свечой следом); перевёрнутый молот / падающая звезда; пинцет — равные экстремумы после тренда; харами, три внутри, три солдата / вороны.</li><li><b>Факторы слияния:</b> ключевой уровень, свеча-сигнал на нём, тренд, свободное пространство до цели, скользящие рядом, RSI. Каждый ≈ +15–20% к вероятности, но 100% не бывает — стоп всегда. В сканере — метка «слияние N/7» и фильтр.</li><li>На графике стрелки ↑ и ↓ — найденные свечные модели (переключатель «Свечные модели»).</li></ul>");
   html += sec("Фундамент", "<ul><li><b>Фундамент работает вместе с техникой.</b> График показывает реальных покупателей и продавцов, фундамент — прогноз. Хороший прогноз без разворота на графике — только watchlist и алерт.</li><li><b>Новости.</b> Экономический календарь (investing.com, фильтр «три звезды», США): процентная ставка ФРС, ВВП, Non-Farm Payrolls (первая пятница месяца), инфляция и индексы цен CPI/PCE (двигатель решения по ставке). Важно не само число, а расхождение с прогнозом: прогноз рынок уже заложил.</li><li><b>Правила:</b> новость — казино (примерно треть — без изменений, треть — против нас, треть — за нас). Перед сильной новостью в новые сделки не входим, прибыльные позиции частично фиксируем. По понедельникам не торгуем. Полоса вверху приложения напоминает о новостях на сегодня и завтра.</li><li><b>Под графиком Finviz:</b> EPS и выручка должны расти; число акций — стабильно или снижается (байбэк). Допэмиссия и конвертируемые облигации давят на цену. Ожидаемый рост EPS больше 20% — плюс. EPS растёт, а цена падает — ищем точку разворота. Замедление роста выручки тоже бьёт по цене.</li><li><b>Бета</b> ниже 1 — бумага ходит медленно, деньги «закопаны»: не торгуем (фильтр в сканере). <b>Short float</b> от 10% — топливо: стопы шортистов разгоняют рост. <b>Цель аналитиков</b> — ориентир потенциала.</li><li><b>Процесс автора:</b> технический отбор (от 10 млрд $, MN → W → D, ~50–60 бумаг) → оставить те, где есть ТВХ или алерт (~25) → по каждой запрос к ИИ: последние события, ближайшие события, сравнение с конкурентами, риски (кнопка в панели бумаги) → проверить показатели Finviz → ~15 бумаг на неделю.</li><li><b>Сектора.</b> Сектор часто идёт целиком — выбирайте в нём лучшую бумагу (панель «Сектора» в сканере). Ставка растёт — выигрывают банки и финансы. Диверсифицируйте: автор работает с риском 0,5% и вдвое большим числом бумаг из разных секторов.</li></ul>");
+  html += sec("Индивидуальная стратегия", "<ul><li><b>Стратегия — договор с самим собой</b>: что, как, когда и с каким риском торгуете. Записали, подписали — не нарушаете. Три опоры успешного трейдера: своя стратегия, риск-менеджмент, дневник.</li><li><b>1. Знание и понимание:</b> какой сетап и на каком ТФ я торгую (самое важное); бумаги и сектора, которые знаю; как на них работает теханализ (тренд или накопления), отрабатываются ли уровни и паттерны; гэповые бумаги не торгуем; сезонность; дни и время торговли (автор не торгует в понедельник, пятницу и 1-го числа); корреляции.</li><li><b>2. Предпосылка и подготовка:</b> скринер → watchlist из 10–15 бумаг под свой сетап; по каждой «проверить всё» (старшие ТФ, уровни, скользящие, RSI); «звонок другу» — взгляд знающего человека на фундамент или опционы; алерты, чтобы решение было готово заранее.</li><li><b>3. ТВХ и подтверждение:</b> конкретные условия входа (например, ложный пробой одной свечой с закрытием над уровнем) и время — на открытии или в последние 5–10 минут перед закрытием, а не весь день у графика. Подтверждение — младший ТФ, скользящие, RSI — по желанию. Всегда сначала структура импульс — коррекция, потом свечи.</li><li><b>4. Риск и сопровождение:</b> R:R по статистике дневника (1:3 при 50% прибыльных — очень хорошо, 1:2 при 70% — нормально); правило сейфа, безубыток, ручное закрытие — да или нет. <b>Массовое закрытие портфеля</b> (опыт автора): открытые позиции дают +5% к депозиту и впереди «казиношная» новость — фиксируем всё прибыльное, около нуля оставляем.</li><li><b>5. Дневник:</b> статистика по каждой стратегии; что не работает — корректируем или убираем. До трёх стратегий (тренд, флет, разворот), осваиваем по одной.</li><li>В приложении: раздел «Стратегия» — договор; в «Сделке» выберите договор — вердикт покажет нарушения; в «Журнале» — статистика по стратегиям и отдельно по сделкам с нарушением.</li></ul>");
   html += sec("Риск и тейк", "<ul><li>Риск 1% на сделку с комиссией, до ~15 позиций.</li><li>R:R: 1:1 — минус; 1:2 — минимум; цель 1:3+. При 1:3 доля прибыльных 45% — очень хороший результат, 50% — удвоение депозита.</li><li>Тейк — следующий уровень, ~80% пути.</li><li>Перед отчётом не входим, прибыльные позиции частично фиксируем.</li></ul>");
   html += sec("Сопровождение сделки", "<ul><li><b>Стоп двигаем только при новой ТВХ</b> (ретест, пробой, выход из накопления, ложный пробой), лучше с подтверждением на H4. Стоп всегда за последним минимумом — за паттерном последнего входа.</li><li><b>Докупка</b> — отдельная сделка: своя ТВХ, свой стоп, риск от текущего депозита. Тейк общий (по старшему ТФ). Стопы всех прежних частей переносим на стоп докупки: первые части оказываются в безубытке или в плюсе.</li><li><b>У тейка</b>: закрыть всё; или на личном счёте при сильном тренде — закрыть 50% (иногда 80%), стоп в безубыток, тейк убрать и держать по тренду.</li><li><b>Закрыть вручную</b> — если нарисовался максимум (две свечи против нас) и подтверждён слом структуры, а не «кажется». Причину — в журнал.</li><li><b>Правило сейфа</b> (по желанию): путь до тейка делим на 3 части; прошли треть — закрыть 50% и стоп в безубыток, дальше стоп подтягиваем. Лучше работает на W и MN, на форексе и крипте; придумано, чтобы новичок не терял много.</li><li>Сопровождение — ежедневно ~30 минут. Если по журналу «зря закрыл» повторяется — не смотрите в терминал: только стоп или тейк.</li><li>1–2 числа месяца проверяйте закрытие месячных свечей.</li></ul>");
   html += '<p class="note">Конспект обучающего курса для самостоятельной работы, не инвестиционная рекомендация. Графики: TradingView Lightweight Charts™.</p>';
@@ -1047,8 +1277,10 @@ function renderSettingsInfo() {
 }
 
 /* ======================= запуск ======================= */
-function renderAll(soft) { renderJournal(soft); renderPlan(soft); renderNews(); }
+function renderAll(soft) { renderJournal(soft); renderPlan(soft); renderStrategies(soft); renderNews(); }
 initScan(); initTrade(); initJournal(); initPlan(); initGuide(); initSettings();
+$$("[data-st-new]").forEach(function (b) { b.onclick = function () { stEditing = { obj: stTemplate(b.dataset.stNew) }; renderStEdit(); var el = $("#stEdit"); if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth" }); }; });
+$("#t_strategy").addEventListener("change", onTradeChange);
 if (!Store.st.prefs) { Store.st.prefs = prefsLocal(); Store.st.prefs.u = 1; lsSet(LS_STATE, Store.st); } // любые настройки с другого устройства новее
 route(); renderAll(); calc(); renderSettingsInfo();
 if (PAIRED) setTimeout(function () { toast(PAIRED); }, 300);

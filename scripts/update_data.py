@@ -375,6 +375,9 @@ def tf_struct(df, key, limit):
           "pb": [rnd(o[-2]), rnd(h[-2]), rnd(l[-2]), rnd(c[-2])],
           "cp": candles(o, h, l, c, a), "d": t[-1],
           "ch": candle_character(o, h, l, c, a), "wv": waves(o, c, p, a), "bb": bull_share(o, c), "ma": moving(c)}
+    if key == "D":  # урок «Индивидуальная стратегия»: бумаги, которые ходят гэпами, не торгуем
+        g = np.abs(o[-120:][1:] - c[-120:][:-1]) > 0.5 * a
+        st["gp"] = round(float(g.mean()), 3) if len(g) else None
     chart = [[t[i], rnd(o[i]), rnd(h[i]), rnd(l[i]), rnd(c[i])] for i in range(len(c))]
     # отметки свечных моделей для графика: последние 150 свечей, только направленные модели
     marks = []
