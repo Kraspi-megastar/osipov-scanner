@@ -351,7 +351,8 @@ def bull_share(o, c, n=10):
 
 
 def moving(c):
-    """Последние значения скользящих: SMA 50/100/200 и EMA 200."""
+    """Последние значения скользящих: SMA 50/100/200 и EMA 200; x — последнее пересечение 50 и 200
+    за 30 свечей: [+1 — 50-я пересекла 200-ю снизу вверх (покупка), −1 — сверху вниз (продажа), свечей назад]."""
     s = pd.Series(c)
     out = {}
     for k in (50, 100, 200):
@@ -359,6 +360,11 @@ def moving(c):
             out[f"s{k}"] = rnd(float(s.rolling(k).mean().iloc[-1]))
     if len(c) >= 200:
         out["e200"] = rnd(float(s.ewm(span=200, adjust=False).mean().iloc[-1]))
+        d = np.sign((s.rolling(50).mean() - s.rolling(200).mean()).to_numpy()[-31:])
+        for k in range(len(d) - 1, 0, -1):
+            if np.isfinite(d[k]) and np.isfinite(d[k - 1]) and d[k] != d[k - 1] and d[k] != 0:
+                out["x"] = [int(d[k]), int(len(d) - 1 - k)]
+                break
     return out
 
 

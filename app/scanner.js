@@ -199,17 +199,50 @@
       epsY: epsY, revY: revY, shY: shY, up: up, f: f, epsUp: epsUp };
   }
 
+  // ---------- круглая цифра (финальный урок): шаг зависит от цены — у бумаги за 11 $ круглые 11 и 11,5, за 300 $ — 300, 310
+  function roundStep(px) {
+    var steps = [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100], x = px / 20, st = steps[0];
+    steps.forEach(function (q) { if (q <= x) st = q; });
+    return st;
+  }
+  function roundNear(lvl, A) {
+    if (!isFinite(lvl) || !(lvl > 0)) return null;
+    var st = roundStep(lvl), r = Math.round(lvl / st) * st;
+    return Math.abs(lvl - r) <= 0.1 * st ? +r.toFixed(2) : null;   // ±0,5% цены: «300 → 301–302» у автора
+  }
+  // ---------- скользящие (финальный урок): снизу — тенденция вверх, сверху — вниз; пересечение 50 и 200 — точка входа
+  var LOWER = { M: "W", W: "D", D: "H4" };
+  function maName(k) { return k === "e200" ? "EMA 200" : "SMA " + k.slice(1); }
+  function maTags(t, tf, sgn) {
+    var ok = [], warn = [], d = t[tf], ma = (d && d.ma) || {}, px = t.px;
+    if (isFinite(ma.s200) && isFinite(ma.s50) && px > 0) {
+      var up = px > ma.s200 && ma.s50 > ma.s200, dn = px < ma.s200 && ma.s50 < ma.s200;
+      if (sgn > 0 ? up : dn) ok.push("скользящие " + (sgn > 0 ? "снизу" : "сверху") + ": тенденция за нас");
+      else if (sgn > 0 ? dn : up) warn.push("скользящие " + (sgn > 0 ? "сверху" : "снизу") + ": тенденция против нас");
+    }
+    if (ma.x && ma.x[1] <= 20) {
+      var golden = ma.x[0] > 0;
+      (golden === (sgn > 0) ? ok : warn).push((golden ? "50-я пересекла 200-ю вверх" : "50-я пересекла 200-ю вниз") + " " + (ma.x[1] ? ma.x[1] + " св. назад" : "на последней свече"));
+    }
+    return { ok: ok, warn: warn };
+  }
+
   // Структурные факторы слияния: каждый ≈ +15–20% к вероятности, 100% не бывает
-  function confluence(t, tf, sgn, h, rsi, pa) {
-    var tfd = t[tf], lvl = h.lvl, A = tfd.a, ma = tfd.ma || {};
-    var maNear = Object.keys(ma).filter(function (k) { return isFinite(ma[k]) && isFinite(lvl) && Math.abs(ma[k] - lvl) <= 0.6 * A; })
-      .map(function (k) { return k === "e200" ? "EMA 200" : "SMA " + k.slice(1); });
+  function confluence(t, tf, sgn, h, rsi, pa, mt) {
+    var tfd = t[tf], lvl = h.lvl, A = tfd.a;
+    var near = function (ma, label) { return Object.keys(ma || {}).filter(function (k) { return k !== "x" && isFinite(ma[k]) && isFinite(lvl) && Math.abs(ma[k] - lvl) <= 0.6 * A; })
+      .map(function (k) { return maName(k) + label; }); };
+    // скопление скользящих ищем и на младшем ТФ: «может, здесь нет, а на младшем их целый сгусток»
+    var lo = LOWER[tf], maNear = near(tfd.ma, "").concat(lo && t[lo] ? near(t[lo].ma, " (" + (lo === "M" ? "MN" : lo) + ")") : []);
+    var rn = roundNear(lvl, A);
     var f = [
       { k: "level", t: "Ключевой уровень: цена в зоне", ok: h.zs.z === "in" },
+      { k: "round", t: "Уровень у круглой цифры", ok: rn != null, d: rn != null ? "≈ " + rn : "" },
       { k: "candle", t: "Свеча-сигнал на уровне", ok: h.trg.length > 0, d: h.trg.join(", ") },
       { k: "trend", t: "Тренд в нашу сторону (MN или W)", ok: trend(view(t.M, sgn)) === "up" || trend(view(t.W, sgn)) === "up" },
       { k: "space", t: "Свободное пространство до цели (R:R ≥ 3)", ok: h.pl.rr >= 3 },
-      { k: "ma", t: "Скользящие рядом с уровнем", ok: maNear.length > 0, d: maNear.join(", ") },
+      { k: "ma", t: "Скользящие: рядом с уровнем или пересечение 50/200 за нас", ok: maNear.length > 0 || (mt && mt.ok.some(function (x) { return /пересекла/.test(x); })),
+        d: maNear.concat(mt ? mt.ok.filter(function (x) { return /пересекла/.test(x); }) : []).join(", ") },
       { k: "rsi", t: "Подтверждение RSI", ok: rsi.ok.length > 0, d: rsi.ok.join(", ") },
       { k: "pa", t: "Прайс экшен за нас (контроль или противник выдыхается)", ok: pa.ok.length > 0, d: pa.ok.join(", ") }
     ];
@@ -401,6 +434,8 @@
     var hiW = long ? "перекупленности" : "перепроданности";
     if (w.ob && m.ob && rsiInfo(view(t.D, sgn)).ob) warn.push("все ТФ в " + hiW + ": продолжение 50/50");
     else if (w.ob || m.ob) warn.push((m.ob ? "MN" : "W") + " в " + hiW + ": ближе к фиксации, чем ко входу");
+    // финальный урок: месяц в перекупленности — «покупать уже нечего», ищем продажу после технического разворота
+    if (m.os) ok.push(long ? "MN в перепроданности: продавать уже нечего" : "MN в перекупленности: покупать уже нечего — ищем продажу");
     return { ok: ok, warn: warn, now: isFinite(e.now) ? (long ? e.now : 100 - e.now) : null };
   }
 
@@ -437,13 +472,14 @@
           if (cfg.noGap && t.D && t.D.gp > 0.15) return;        // ходит гэпами: уровни пробивает открытием
           var fu = fundInfo(t, sgn);
           if (cfg.betaMin && fu && fu.betaLow) return;          // автор: где бета меньше единицы — не торгуем
-          var rs = rsiTags(t, cfg.tf, sgn), pa = paTags(t, cfg.tf, sgn), cf = confluence(t, cfg.tf, sgn, h, rs, pa);
+          var rs = rsiTags(t, cfg.tf, sgn), pa = paTags(t, cfg.tf, sgn), mt = maTags(t, cfg.tf, sgn);
+          var cf = confluence(t, cfg.tf, sgn, h, rs, pa, mt);
           if (cfg.minCf && cf.n < cfg.minCf) return;
           res.push({
             s: t.s, n: t.n, sec: t.sec, mc: t.mc, px: t.px, dir: dir, tf: cfg.tf, k: h.k,
             name: (dir === "long" ? SETUPS : SETUPS_SHORT)[h.k], why: h.why, zone: h.zs.z, dAtr: h.zs.d,
             entry: h.pl.entry, stop: h.pl.stop, take: h.pl.take, level: h.lvl, takeLevel: h.pl.level, rr: h.pl.rr,
-            trg: h.trg, mT: mT, wT: wT, e: t.e || null, eDays: ed, atr: t[cfg.tf].a, rsi: rs, pa: { ok: pa.ok, warn: pa.warn }, cf: cf, fu: fu ? { ok: fu.ok, warn: fu.warn, up: fu.up } : null
+            trg: h.trg, mT: mT, wT: wT, e: t.e || null, eDays: ed, atr: t[cfg.tf].a, rsi: rs, pa: { ok: pa.ok.concat(mt.ok), warn: pa.warn.concat(mt.warn) }, cf: cf, fu: fu ? { ok: fu.ok, warn: fu.warn, up: fu.up } : null
           });
         });
       });
@@ -465,6 +501,6 @@
     return out;
   }
 
-  var api = { scan: scan, scanTicker: scanTicker, trend: trend, view: view, phase: phase, rsiInfo: rsiInfo, rsiTags: rsiTags, paInfo: paInfo, paTags: paTags, fundInfo: fundInfo, candlesFor: candlesFor, CANDLES: CANDLES, CH_TEXT: CH_TEXT, SETUPS: SETUPS, SETUPS_SHORT: SETUPS_SHORT };
+  var api = { scan: scan, scanTicker: scanTicker, trend: trend, view: view, phase: phase, rsiInfo: rsiInfo, rsiTags: rsiTags, paInfo: paInfo, paTags: paTags, fundInfo: fundInfo, maTags: maTags, roundNear: roundNear, candlesFor: candlesFor, CANDLES: CANDLES, CH_TEXT: CH_TEXT, SETUPS: SETUPS, SETUPS_SHORT: SETUPS_SHORT };
   if (typeof module !== "undefined" && module.exports) module.exports = api; else root.OsipovScanner = api;
 })(this);
